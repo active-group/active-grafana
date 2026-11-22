@@ -2,6 +2,7 @@
   (:require [active-grafana.grafana-api :as sut]
             [active-grafana.settings :as settings]
             [active-grafana.examples :as examples]
+            [active-grafana.grafana-api-responses :as api-examples]
             [active-grafana.helper :as helper]
             [babashka.http-client  :as http]
             [babashka.process :refer [shell]]
@@ -37,6 +38,9 @@
 (defn grafana-env-admin-password [password]
   ;; https://grafana.com/docs/grafana/latest/setup-grafana/configure-grafana/#admin_password
   (gf-security-env "admin_password" password))
+
+(defn exit-ok? [result]
+  (zero? (:exit result)))
 
 (defn wait-for-grafana! [attempt grafana-instance]
   (if (> attempt 25)
@@ -86,9 +90,32 @@
     (println token)
     token))
 
+(defn container-exists? [grafana-instance]
+  (let [docker-command ["docker" "container" "inspect" (grafana-container-name grafana-instance)]
+        result (apply shell
+                      {:out :string
+                       :err :string
+                       :continue true}
+                      docker-command)]
+    (exit-ok? result)))
+
+(defn force-remove-container! [grafana-instance]
+  (let [docker-remove-command ["docker" "rm" "-f" (grafana-container-name grafana-instance)]
+        remove-result         (apply shell docker-remove-command)]
+    (if (exit-ok? remove-result)
+      (do (println "Grafana instace was teared down successfully")
+          remove-result)
+      (throw (ex-info "Failed to force remove the grafana instances dpocker container."
+                      {:exit                  (:exit remove-result)
+                       :remove-result         remove-result
+                       :grafana-instance      grafana-instance
+                       :docker-remove-command docker-remove-command})))))
+
 (defn setup-grafana-instance! [grafana-instance]
   (println "Setting up the following grafana instance: ")
   (println (pr-str grafana-instance))
+  (when (container-exists? grafana-instance)
+    (force-remove-container! grafana-instance))
   (let [docker-command ["docker" "run" "-d"
                         "--name" (grafana-container-name grafana-instance)
                         "-p" (str (settings/grafana-instance-port grafana-instance) ":3000")
@@ -96,10 +123,8 @@
                         "-e" (grafana-env-admin-password admin-password)
                         ;; TODO: pin the grafana image version in the next line
                         "grafana/grafana"]
-        #_["docker" "run" "-d" "--name" (grafana-container-name grafana-instance) "-p" (str (settings/grafana-instance-port grafana-instance) ":3000") "-e" "GF_SECURITY_ADMIN_USER=admin" "-e" "GF_SECURITY_ADMIN_PASSWORD=admin-password" grafana/grafana]
-        _ (println "Using the following docker command: " (str/join " " docker-command))
         result         (apply shell docker-command)]
-    (if (zero? (:exit result))
+    (if (exit-ok? result)
       (do (wait-for-grafana! 1 grafana-instance)
           (let [service-account-id       (create-service-account! grafana-instance)
                 api-token                (create-api-token! grafana-instance service-account-id)
@@ -114,14 +139,8 @@
 (defn teardown-grafana-instance! [grafana-instance]
   (println "Tearing down the following grafana instance: ")
   (println (pr-str grafana-instance))
-  (let [docker-remove-command ["docker" "rm" "-f" (grafana-container-name grafana-instance)]
-        remove-result         (apply shell docker-remove-command)]
-    (if (zero? (:exit remove-result))
-      (println "Grafana instace was teared down successfully")
-      (throw (ex-info "Failed to stop the grafana instance"
-                      {:exit                  (:exit remove-result)
-                       :remove-result         remove-result
-                       :docker-remove-command docker-remove-command})))))
+  (when (exit-ok? (force-remove-container! grafana-instance))
+    (println "Grafana instace was teared down successfully")))
 
 (defn with-grafana-instances! [& grafana-instances]
   (fn grafana-instance-fixture [f]
@@ -138,12 +157,23 @@
                             folders
                             dashboards
                             panels
-                            alerts]}]
+                            alerts]
+                     :or   {folders    []
+                            dashboards []
+                            panels     []
+                            alerts     []}}]
   (fn data-fixture [f]
-    #_(http/post (sut/make-request-url (settings/grafana-instance-url grafana-instance)
-                                       "TODO: endpoint url")
-                 (sut/make-request-map :token (settings/grafana-instance-token grafana-instance)
-                                       :body "TODO: request body, should be somehting from example"))
+    ;; TODO complete creating folders and so on in this fixture.
+    #_(doseq [folder folders]
+        (http/post (str (settings/grafana-instance-url
+                         grafana-instance)
+                        "/api/folders")
+                   {:headers {"Content-Type"  "application/json"
+                              "Accepts"       "application/json"
+                              "Authorization"
+                              (str "Bearer " (settings/grafana-instance-token grafana-instance))}
+                    :body    (helper/clj->json
+                              (api-examples/make-compact-folder 1 folder))}))
     (println "Setup data on the grafana instance using its http api.")
     (println "TODO: Setup the data...")
     (f)
@@ -154,41 +184,47 @@
 (t/use-fixtures :once
   (with-grafana-instances! grafana-a-instance)
   (with-data!
-    :grafana-instance grafana-a-instance
+    :grafana-instance (first *running-grafana-instances*)
     :folders examples/folders
     :dashboards examples/dashboards
     :panels examples/panels
     :alerts examples/alerts))
 
-(deftest grafana-instance-running?-test
-  (testing "The first grafana instance is running"
-    (is (= "http://localhost:3000" (settings/grafana-instance-url (first *running-grafana-instances*))))
+(defn status-ok? [http-response]
+  (= 200 (:status http-response)))
+
+(deftest grafana-instance-registered?-test
+  (testing "The first grafana instance is running. Since `*running-grafana-instances*` is populated accordingly. See "
+    (is (= (settings/grafana-instance-url grafana-a-instance)
+           (settings/grafana-instance-url (first *running-grafana-instances*))))
     (let [token-probe (settings/grafana-instance-token (first *running-grafana-instances*))]
       (is (string? token-probe))
       (is (not (str/blank? token-probe))))))
 
-#_(deftest get-all-alert-rules-test
-    (let [probe (sut/get-all-alert-rules
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+(deftest get-all-alert-rules-test
+  (let [probe (sut/get-all-alert-rules
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*)))]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
 #_(deftest get-alert-rule-by-uid-test
     (let [probe (sut/get-alert-rule-by-uid
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "irrelevant-uid")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest create-alert-rule-test
-    (let [probe (sut/create-alert-rule
+    (let [alert-rule (api-examples/make-alert-rule 1 (merge examples/alert
+                                                            {:folder-uid sut/auxiliary-root-folder-uid}))
+          probe (sut/create-alert-rule
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
-                 "{}")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+                 (helper/clj->json alert-rule))]
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest update-alert-rule-test
     (let [probe (sut/update-alert-rule
@@ -196,31 +232,31 @@
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "irrelevant-uid"
                  "{}")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest get-dashboards-test
     (let [probe (sut/get-dashboards
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest get-dashboard-by-uid-test
     (let [probe (sut/get-dashboard-by-uid
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "irrelevant-uid")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest create-update-dashboard-test
     (let [probe (sut/create-update-dashboard
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "{}")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest find-dashboards-by-query-test
     (let [query "query"
@@ -228,23 +264,23 @@
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  query)]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest get-folders-test
     (let [probe (sut/get-folders
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest get-folder-by-folder-uid-test
     (let [probe (sut/get-folder-by-folder-uid
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "irrelevant-uid")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest find-folders-by-query-test
     (let [query "query"
@@ -252,39 +288,39 @@
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  query)]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest create-folder-test
     (let [probe (sut/create-folder
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "title")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest get-library-panels-test
     (let [probe (sut/get-library-panels
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest get-library-element-by-uid-test
     (let [probe (sut/get-library-element-by-uid
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "irrelevant-uid")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest create-library-element-test
     (let [probe (sut/create-library-element
                  (settings/grafana-instance-url (first *running-grafana-instances*))
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "{}")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
 
 #_(deftest update-library-element-test
     (let [probe (sut/update-library-element
@@ -292,5 +328,5 @@
                  (settings/grafana-instance-token (first *running-grafana-instances*))
                  "irrelevant-uid"
                  "{}")]
-      (testing "TODO"
-        (is (= "DONE" "TODO")))))
+      (testing "The http response status is ok. (http statud code = 200)"
+        (is (status-ok? probe)))))
