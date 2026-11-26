@@ -188,11 +188,14 @@
                              ;; alternative: check for changes before overwriting
                              (dissoc "version")
                              (dissoc "id"))]
-    {"dashboard" target-dashboard
-     "message"   to-message
+    (api/make-dashboard-request-body
+     target-dashboard
+     to-folder-uid
+     :message
+     to-message
      ;; TODO: should we check for changes before overwriting?
-     "overwrite" true
-     "folderUid" to-folder-uid}))
+     :overwrite?
+     true)))
 
 (defn copy-dashboard
   "Copy a dashboard from a grafana instance to another instance.

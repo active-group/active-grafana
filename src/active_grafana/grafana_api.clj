@@ -239,6 +239,15 @@
 
 ;; >>> DASHBOARDS
 
+(defn make-dashboard-request-body [dashboard
+                                   folder-uid
+                                   & {:keys [message
+                                             overwrite?]}]
+  {"dashboard" dashboard
+   "folderUid" folder-uid
+   "message"   message
+   "overwrite" overwrite?})
+
 ;; GET /api/search/?type=dash-db
 ;; https://grafana.com/docs/grafana/latest/developers/http_api/folder_dashboard_search/#search-folders-and-dashboards
 ;; Note the following query-parameter:
