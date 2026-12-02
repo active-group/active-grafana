@@ -362,7 +362,7 @@
 (defn make-alert-rule
   ([] (make-alert-rule (random-id)))
   ([id] (make-alert-rule id {}))
-  ([id {:keys [uid title folder-uid dashboard-uid labels]
+  ([id {:keys [uid title folder-uid dashboard-uid labels receiver]
         :or   {uid        (random-alert-uid)
                title      (random-alert-title)
                folder-uid (random-folder-uid)
@@ -371,26 +371,26 @@
           (string? uid)
           (string? title)
           (string? folder-uid)
+          (or (nil? receiver) (string? receiver))
           (or (nil? dashboard-uid) (string? dashboard-uid))
           (map? labels)
           (every? string? (keys labels))
           (every? string? (vals labels))]}
-   (cond-> {"record"                nil,
-            "folderUID"             folder-uid,
-            "id"                    id,
-            "condition"             "B",
-            "for"                   "1m",
-            "ruleGroup"             "My evaluation group",
-            "uid"                   uid,
-            "keep_firing_for"       "0s",
-            "labels"                {"my-custom-label" "my-example"},
-            "annotations"           {"__panelId__" (str id)},
-            "title"                 title,
-            "isPaused"              false,
-            "execErrState"          "Error",
-            "notification_settings" {"receiver" "grafana-default-email"},
-            "noDataState"           "NoData",
-            "updated"               "2026-06-22T15:56:27Z",
+   (cond-> {"record"          nil,
+            "folderUID"       folder-uid,
+            "id"              id,
+            "condition"       "B",
+            "for"             "1m",
+            "ruleGroup"       "My evaluation group",
+            "uid"             uid,
+            "keep_firing_for" "0s",
+            "labels"          {"my-custom-label" "my-example"},
+            "annotations"     {"__panelId__" (str id)},
+            "title"           title,
+            "isPaused"        false,
+            "execErrState"    "Error",
+            "noDataState"     "NoData",
+            "updated"         "2026-06-22T15:56:27Z",
             "data"
             [{"refId"             "B",
               "queryType"         "",
@@ -427,8 +427,9 @@
                "maxDataPoints" 43200,
                "refId"         "A",
                "type"          "math"}}],
-            "orgID"                 1}
+            "orgID"           1}
      dashboard-uid (assoc-in ["annotations" "__dashboardUid__"] dashboard-uid)
+     receiver      (assoc "notification_settings" {"receiver" "grafana-default-email"}),
      labels        (assoc "labels" labels))))
 
 (defn get-all-alert-rules-response [alerts]

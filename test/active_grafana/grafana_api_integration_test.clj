@@ -13,11 +13,11 @@
 (def admin-password "admin-password")
 
 (def grafana-a-instance
-  (settings/->Grafana-Instance "http://localhost:3000"
+  (settings/->Grafana-Instance "http://localhost:3002"
                                nil))
 
 (def grafana-b-instance
-  (settings/->Grafana-Instance "http://localhost:3001"
+  (settings/->Grafana-Instance "http://localhost:3003"
                                nil))
 
 (def ^:dynamic *running-grafana-instances* [])
@@ -111,7 +111,67 @@
                        :grafana-instance      grafana-instance
                        :docker-remove-command docker-remove-command})))))
 
-(defn setup-grafana-instance! [grafana-instance]
+(defn create! [grafana-instance endpoint thing]
+  (http/post (str (settings/grafana-instance-url
+                   grafana-instance)
+                  endpoint)
+             {:headers {"Content-Type" "application/json"
+                        "Accepts"      "application/json"
+                        "Authorization"
+                        (str "Bearer " (settings/grafana-instance-token grafana-instance))}
+              :body    (helper/clj->json thing)}))
+
+(defn seed-data! [& {:keys [grafana-instance
+                            folders
+                            dashboards
+                            panels
+                            alerts]
+                     :as   _options
+                     :or   {folders    []
+                            dashboards []
+                            panels     []
+                            alerts     []}}]
+  (let [folder-uid    (:uid (first folders))
+        dashboard-uid (:uid (first dashboards))]
+    (println (str "Seeding data on the grafana instance using its http api. "
+                  "("
+                  (settings/grafana-instance-url grafana-instance)
+                  ")"))
+    (doseq [[idx folder] (map-indexed vector folders)]
+      (create! grafana-instance
+               "/api/folders"
+               (api-examples/make-compact-folder (inc idx) folder)))
+    (doseq [[idx panel] (map-indexed vector panels)]
+      (create! grafana-instance
+               "/api/library-elements"
+               (api-examples/make-library-element (inc idx) (assoc panel :folder-uid folder-uid))))
+    (doseq [[idx alert] (map-indexed vector alerts)]
+      (create! grafana-instance
+               "/api/v1/provisioning/alert-rules"
+               (api-examples/make-alert-rule
+                (inc idx)
+                (assoc alert
+                       :dashboard-uid dashboard-uid
+                       :folder-uid folder-uid))))
+    (doseq [dashboard dashboards]
+      (create! grafana-instance
+               "/api/dashboards/db"
+               (sut/make-dashboard-request-body
+                dashboard
+                folder-uid
+                "irrelevant-message"
+                true)))))
+
+(defn setup-grafana-instance! [{:keys [grafana-instance
+                                       folders
+                                       dashboards
+                                       panels
+                                       alerts]
+                                :as   options
+                                :or   {folders    []
+                                       dashboards []
+                                       panels     []
+                                       alerts     []}}]
   (println "Setting up the following grafana instance: ")
   (println (pr-str grafana-instance))
   (when (container-exists? grafana-instance)
@@ -130,13 +190,14 @@
                 api-token                (create-api-token! grafana-instance service-account-id)
                 running-grafana-instance (settings/grafana-instance-token grafana-instance api-token)]
             (println "Grafana instance is running: " (pr-str running-grafana-instance))
+            (seed-data! (assoc options :grafana-instance running-grafana-instance))
             running-grafana-instance))
       (throw (ex-info "Failed to start the grafana instance"
                       {:exit-code      (:exit result)
                        :result         result
                        :docker-command docker-command})))))
 
-(defn teardown-grafana-instance! [grafana-instance]
+(defn teardown-grafana-instance! [{:keys [grafana-instance]}]
   (println "Tearing down the following grafana instance: ")
   (println (pr-str grafana-instance))
   (when (exit-ok? (force-remove-container! grafana-instance))
@@ -153,53 +214,19 @@
     (run! teardown-grafana-instance! grafana-instances)
     (println "All grafana instances were teared down.")))
 
-(defn with-data! [& {:keys [grafana-instance
-                            folders
-                            dashboards
-                            panels
-                            alerts]
-                     :or   {folders    []
-                            dashboards []
-                            panels     []
-                            alerts     []}}]
-  (fn data-fixture [f]
-    ;; TODO complete creating folders and so on in this fixture.
-    #_(doseq [folder folders]
-        (http/post (str (settings/grafana-instance-url
-                         grafana-instance)
-                        "/api/folders")
-                   {:headers {"Content-Type"  "application/json"
-                              "Accepts"       "application/json"
-                              "Authorization"
-                              (str "Bearer " (settings/grafana-instance-token grafana-instance))}
-                    :body    (helper/clj->json
-                              (api-examples/make-compact-folder 1 folder))}))
-    (println "Setup data on the grafana instance using its http api.")
-    (println "TODO: Setup the data...")
-    (f)
-    ;; NOTE: we do not tear down anything here, since the data in the docker
-    ;; grafana instance is not persisted, since we do not use a docker volume
-    ))
-
 (t/use-fixtures :once
-  (with-grafana-instances! grafana-a-instance)
-  (with-data!
-    :grafana-instance (first *running-grafana-instances*)
-    :folders examples/folders
-    :dashboards examples/dashboards
-    :panels examples/panels
-    :alerts examples/alerts))
+  (with-grafana-instances!
+    {:grafana-instance grafana-a-instance
+     :folders          examples/folders
+     :dashboards       examples/dashboards
+     :panels           examples/panels
+     :alerts           examples/alerts}))
 
 (defn status-ok? [http-response]
   (= 200 (:status http-response)))
 
-(deftest grafana-instance-registered?-test
-  (testing "The first grafana instance is running. Since `*running-grafana-instances*` is populated accordingly. See "
-    (is (= (settings/grafana-instance-url grafana-a-instance)
-           (settings/grafana-instance-url (first *running-grafana-instances*))))
-    (let [token-probe (settings/grafana-instance-token (first *running-grafana-instances*))]
-      (is (string? token-probe))
-      (is (not (str/blank? token-probe))))))
+(defn status-created? [http-response]
+  (= 201 (:status http-response)))
 
 (deftest get-all-alert-rules-test
   (let [probe (sut/get-all-alert-rules
@@ -208,47 +235,59 @@
     (testing "The http response status is ok. (http statud code = 200)"
       (is (status-ok? probe)))))
 
-#_(deftest get-alert-rule-by-uid-test
-    (let [probe (sut/get-alert-rule-by-uid
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 "irrelevant-uid")]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-alert-rule-by-uid-test
+  (let [probe (sut/get-alert-rule-by-uid
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               examples/alert-uid)]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
-#_(deftest create-alert-rule-test
-    (let [alert-rule (api-examples/make-alert-rule 1 (merge examples/alert
-                                                            {:folder-uid sut/auxiliary-root-folder-uid}))
-          probe (sut/create-alert-rule
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 (helper/clj->json alert-rule))]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest create-alert-rule-test
+  (let [alert-rule (api-examples/make-alert-rule 500 {:uid "test-uid"
+                                                      :title "My test alert title"
+                                                      :folder-uid examples/folder-uid
+                                                      :dashboard-uid examples/dashboard-uid})
+        probe (sut/create-alert-rule
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               (helper/clj->json alert-rule))]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-created? probe)))))
 
+;; TODO: fix the following test
 #_(deftest update-alert-rule-test
-    (let [probe (sut/update-alert-rule
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 "irrelevant-uid"
-                 "{}")]
+    (let [alert-rule (api-examples/make-alert-rule 1 {:title         "My updated alert title"
+                                                      :folder-uid    examples/folder-uid
+                                                      :dashboard-uid examples/dashboard-uid})
+          probe      (try (sut/update-alert-rule
+                           (settings/grafana-instance-url (first *running-grafana-instances*))
+                           (settings/grafana-instance-token (first *running-grafana-instances*))
+                           examples/alert-uid
+                           (helper/clj->json alert-rule))
+                          (catch Exception e
+                            (println "TEST: ")
+                            (println (pr-str (ex-data e)))
+                            (println (pr-str (keys (ex-data e))))
+                            (println (pr-str (:status (ex-data e))))
+                            (println (pr-str (helper/json->clj (:request (ex-data e)))))))]
       (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+        (is (= "TODO" (helper/json->clj probe))))))
 
-#_(deftest get-dashboards-test
-    (let [probe (sut/get-dashboards
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-dashboards-test
+  (let [probe (sut/get-dashboards
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*)))]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
-#_(deftest get-dashboard-by-uid-test
-    (let [probe (sut/get-dashboard-by-uid
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 "irrelevant-uid")]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-dashboard-by-uid-test
+  (let [probe (sut/get-dashboard-by-uid
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               examples/dashboard-uid)]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
 #_(deftest create-update-dashboard-test
     (let [probe (sut/create-update-dashboard
@@ -258,38 +297,38 @@
       (testing "The http response status is ok. (http statud code = 200)"
         (is (status-ok? probe)))))
 
-#_(deftest find-dashboards-by-query-test
-    (let [query "query"
-          probe (sut/find-dashboards-by-query
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 query)]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest find-dashboards-by-query-test
+  (let [query "query"
+        probe (sut/find-dashboards-by-query
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               query)]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
-#_(deftest get-folders-test
-    (let [probe (sut/get-folders
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-folders-test
+  (let [probe (sut/get-folders
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*)))]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
-#_(deftest get-folder-by-folder-uid-test
-    (let [probe (sut/get-folder-by-folder-uid
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 "irrelevant-uid")]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-folder-by-folder-uid-test
+  (let [probe (sut/get-folder-by-folder-uid
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               examples/folder-uid)]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
-#_(deftest find-folders-by-query-test
-    (let [query "query"
-          probe (sut/find-folders-by-query
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 query)]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest find-folders-by-query-test
+  (let [query "query"
+        probe (sut/find-folders-by-query
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               query)]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
 #_(deftest create-folder-test
     (let [probe (sut/create-folder
@@ -299,20 +338,20 @@
       (testing "The http response status is ok. (http statud code = 200)"
         (is (status-ok? probe)))))
 
-#_(deftest get-library-panels-test
-    (let [probe (sut/get-library-panels
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*)))]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-library-panels-test
+  (let [probe (sut/get-library-panels
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*)))]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
-#_(deftest get-library-element-by-uid-test
-    (let [probe (sut/get-library-element-by-uid
-                 (settings/grafana-instance-url (first *running-grafana-instances*))
-                 (settings/grafana-instance-token (first *running-grafana-instances*))
-                 "irrelevant-uid")]
-      (testing "The http response status is ok. (http statud code = 200)"
-        (is (status-ok? probe)))))
+(deftest get-library-element-by-uid-test
+  (let [probe (sut/get-library-element-by-uid
+               (settings/grafana-instance-url (first *running-grafana-instances*))
+               (settings/grafana-instance-token (first *running-grafana-instances*))
+               examples/panel-uid)]
+    (testing "The http response status is ok. (http statud code = 200)"
+      (is (status-ok? probe)))))
 
 #_(deftest create-library-element-test
     (let [probe (sut/create-library-element
