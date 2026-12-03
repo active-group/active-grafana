@@ -31,10 +31,12 @@
 
 (def panel-uid "my-panel")
 (def panel-name "My panel name")
+(def panel-version 1)
 (def another-panel-uid "another-panel")
 (def another-panel-name "Another panel name")
-(def panel {:uid  panel-uid
-            :name panel-name})
+(def panel {:uid     panel-uid
+            :name    panel-name
+            :version panel-version})
 (def another-panel {:uid  another-panel-uid
                     :name another-panel-name})
 (def panels [panel another-panel])
