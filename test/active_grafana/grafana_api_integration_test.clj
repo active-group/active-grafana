@@ -9,17 +9,6 @@
             [clojure.test :as t :refer [deftest testing is]]
             [clojure.string :as str]))
 
-(def admin-user "admin")
-(def admin-password "admin-password")
-
-(def grafana-a-instance
-  (settings/->Grafana-Instance "http://localhost:3002"
-                               nil))
-
-(def grafana-b-instance
-  (settings/->Grafana-Instance "http://localhost:3003"
-                               nil))
-
 (def ^:dynamic *running-grafana-instances* [])
 
 (defn grafana-container-name [grafana-instance]
@@ -42,6 +31,12 @@
 (defn exit-ok? [result]
   (zero? (:exit result)))
 
+(defn status-ok? [http-response]
+  (= 200 (:status http-response)))
+
+(defn status-created? [http-response]
+  (= 201 (:status http-response)))
+
 (defn wait-for-grafana! [attempt grafana-instance]
   (if (> attempt 25)
     (throw (ex-info "Grafana did not become available"
@@ -56,39 +51,29 @@
         (wait-for-grafana! (inc attempt)
                            grafana-instance)))))
 
-(defn create-service-account! [grafana-instance]
-  (let [response (http/post (str (settings/grafana-instance-url
-                                  grafana-instance)
+(defn create-service-account! [grafana-instance admin-user admin-password]
+  (let [response (http/post (str (settings/grafana-instance-url grafana-instance)
                                  "/api/serviceaccounts")
                             {:basic-auth [admin-user admin-password]
                              :headers    {"Content-Type" "application/json"}
                              :body       (helper/clj->json
                                           {:name "api-admin"
-                                           :role "Admin"})})
+                                           :role "Admin"})})]
+    (assert (status-created? response) (str "Could not create service account for grafana instance: "
+                                            (settings/grafana-instance-url grafana-instance)))
+    (-> response (helper/json->clj) (get "id"))))
 
-        service-account-id (-> response
-                               (helper/json->clj)
-                               (get "id"))]
-    (println "Created service account: " service-account-id)
-    service-account-id))
-
-(defn create-api-token! [grafana-instance service-account-id]
-  (let [response (http/post (str (settings/grafana-instance-url
-                                  grafana-instance)
+(defn create-api-token! [grafana-instance service-account-id admin-user admin-password]
+  (let [response (http/post (str (settings/grafana-instance-url grafana-instance)
                                  "/api/serviceaccounts/"
                                  service-account-id
                                  "/tokens")
                             {:basic-auth [admin-user admin-password]
                              :headers    {"Content-Type" "application/json"}
-                             :body       (helper/clj->json
-                                          {:name "api-token"})})
-
-        token (-> response
-                  (helper/json->clj)
-                  (get "key"))]
-    (println "Grafana API token:")
-    (println token)
-    token))
+                             :body       (helper/clj->json {:name "api-token"})})]
+    (assert (status-ok? response) (str "Could not create api token for grafana instance: "
+                                       (settings/grafana-instance-url grafana-instance)))
+    (-> response (helper/json->clj) (get "key"))))
 
 (defn container-exists? [grafana-instance]
   (let [docker-command ["docker" "container" "inspect" (grafana-container-name grafana-instance)]
@@ -163,15 +148,10 @@
                 true)))))
 
 (defn setup-grafana-instance! [{:keys [grafana-instance
-                                       folders
-                                       dashboards
-                                       panels
-                                       alerts]
-                                :as   options
-                                :or   {folders    []
-                                       dashboards []
-                                       panels     []
-                                       alerts     []}}]
+                                       grafana-image
+                                       admin-user
+                                       admin-password]
+                                :as   options}]
   (println "Setting up the following grafana instance: ")
   (println (pr-str grafana-instance))
   (when (container-exists? grafana-instance)
@@ -181,13 +161,12 @@
                         "-p" (str (settings/grafana-instance-port grafana-instance) ":3000")
                         "-e" (grafana-env-admin-user admin-user)
                         "-e" (grafana-env-admin-password admin-password)
-                        ;; TODO: pin the grafana image version in the next line
-                        "grafana/grafana"]
+                        grafana-image]
         result         (apply shell docker-command)]
     (if (exit-ok? result)
       (do (wait-for-grafana! 1 grafana-instance)
-          (let [service-account-id       (create-service-account! grafana-instance)
-                api-token                (create-api-token! grafana-instance service-account-id)
+          (let [service-account-id       (create-service-account! grafana-instance admin-user admin-password)
+                api-token                (create-api-token! grafana-instance service-account-id admin-user admin-password)
                 running-grafana-instance (settings/grafana-instance-token grafana-instance api-token)]
             (println "Grafana instance is running: " (pr-str running-grafana-instance))
             (seed-data! (assoc options :grafana-instance running-grafana-instance))
@@ -216,17 +195,14 @@
 
 (t/use-fixtures :once
   (with-grafana-instances!
-    {:grafana-instance grafana-a-instance
+    {:grafana-instance (settings/->Grafana-Instance "http://localhost:3002" nil)
+     :grafana-image    "grafana/grafana:13.2.4"
+     :admin-user       "admin"
+     :admin-password   "admin-password"
      :folders          examples/folders
      :dashboards       examples/dashboards
      :panels           examples/panels
      :alerts           examples/alerts}))
-
-(defn status-ok? [http-response]
-  (= 200 (:status http-response)))
-
-(defn status-created? [http-response]
-  (= 201 (:status http-response)))
 
 (deftest get-all-alert-rules-test
   (let [probe (sut/get-all-alert-rules
